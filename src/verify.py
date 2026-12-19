@@ -30,11 +30,15 @@ def duck_source(data: Path, workdir: Path) -> duckdb.DuckDBPyConnection:
                 out = workdir / f"{z.name}__{Path(info.filename).name}"
                 with zf.open(info) as src, open(out, "w", encoding="utf-8", newline="") as dst:
                     dst.write(io.TextIOWrapper(src, encoding="cp949", newline="").read())
+    for m in sorted(data.glob("air_monitor_[0-9][0-9][0-9][0-9][0-9][0-9].csv")):
+        # 2026-07 파일부터 값에 따옴표가 붙고 머리줄만 CRLF 로 끝난다. 줄바꿈만 LF 로 맞춰 읽는다.
+        with open(m, encoding="cp949", newline="") as src, open(workdir / m.name, "w", encoding="utf-8", newline="") as dst:
+            dst.write(src.read().replace("\r\n", "\n"))
     con = duckdb.connect()
     con.execute(f"""create table legacy as select filename f, "측정일시" t, "측정소 코드"::int st, "측정항목"::int it,
         "평균값" v from read_csv('{data}/AIR_HOUR_*.csv', header=true, all_varchar=true, filename=true)""")
     con.execute(f"""create table cur as select filename f, "측정일시" t, "측정소 코드"::int st, "측정항목 코드"::int it,
-        "평균값" v from read_csv('{workdir}/*.csv', header=true, all_varchar=true, filename=true)""")
+        "평균값" v from read_csv('{workdir}/*.csv', header=true, all_varchar=true, filename=true, delim=',', quote='"', escape='"')""")
     return con
 
 
@@ -92,9 +96,11 @@ def main() -> None:
         sections.append("## 2. 항목별 건수와 값 합계\n\n원본 파일을 DuckDB로 직접 읽은 값과 이관된 DB 값을 비교했습니다.\n\n"
                         + md_table(["시스템", "항목 코드", "DB 건수", "원본 건수", "DB 합계", "원본 합계", "결과"], rows))
 
-        # 3. 빠진 칸: 25개 측정소 x 6개 항목 x 26,304시간
+        # 3. 빠진 칸: 25개 측정소 x 6개 항목 x 시간. 겹치는 기간(2020~2022)은 두 시스템을, 그 뒤는 신 시스템만 본다.
         expected = len(STATIONS) * len(ITEMS) * HOURS_2020_2022
-        counts = dict(q("select source_system, count(*) from measurement group by 1"))
+        counts = dict(q("""select source_system, count(*) from measurement
+                           where measured_at < '2023-01-01' group by 1"""))
+        last = q("select max(measured_at) from measurement where source_system = 'current'")[0][0]
         missing = q("""
             with g as (select h, s, i from generate_series(timestamp '2020-01-01', timestamp '2022-12-31 23:00',
                          interval '1 hour') h, generate_series(101, 125) s, unnest(array[1,3,5,6,8,9]) i)
@@ -102,17 +108,25 @@ def main() -> None:
             where not exists (select 1 from measurement m where m.source_system = v.src and m.measured_at = g.h
                               and m.station_code = g.s and m.item_code = g.i)
             group by 1, 2, 3 order by 1, 2, 3""")
+        recent_hours = q(f"select (extract(epoch from timestamp '{last}' - timestamp '2023-01-01') / 3600)::int + 1")[0][0]
+        recent_expected = len(STATIONS) * len(ITEMS) * recent_hours
+        recent_count = q("""select count(*) from measurement
+                            where source_system = 'current' and measured_at >= '2023-01-01'""")[0][0]
         sections.append(
             "## 3. 빠진 시간\n\n"
-            f"기대 칸 수는 측정소 25곳 x 항목 6개 x {HOURS_2020_2022:,}시간 = **{expected:,}칸**입니다.\n\n"
+            f"두 시스템이 겹치는 2020~2022년의 기대 칸 수는 측정소 25곳 x 항목 6개 x {HOURS_2020_2022:,}시간 = **{expected:,}칸**입니다.\n\n"
             + md_table(["시스템", "들어간 칸", "빠진 칸"],
                        [(s, counts.get(s, 0), expected - counts.get(s, 0)) for s in ("legacy", "current")])
             + "\n\n빠진 자리 (두 시스템에서 같은 자리가 빠졌으면 원본 자체가 없는 시간입니다)\n\n"
-            + md_table(["시스템", "측정일시", "측정소", "빠진 항목 수"], missing))
+            + md_table(["시스템", "측정일시", "측정소", "빠진 항목 수"], missing)
+            + f"\n\n구 시스템 공개 자료는 2022년에서 끝납니다. 신 시스템만 있는 2023-01-01 ~ {last:%Y-%m-%d %H시}는 "
+              f"기대 칸 {recent_expected:,}칸 중 **{recent_count:,}칸**이 들어갔습니다 (빠진 칸 {recent_expected - recent_count:,}).")
         same_gap = {(h, s) for src, h, s, _ in missing if src == "legacy"} == \
                    {(h, s) for src, h, s, _ in missing if src == "current"}
-        checks.append(("빠진 시간이 두 시스템에서 같은 자리인지", same_gap,
+        checks.append(("빠진 시간이 두 시스템에서 같은 자리인지 (2020~2022)", same_gap,
                        f"빠진 칸 구 {expected - counts.get('legacy', 0)}, 신 {expected - counts.get('current', 0)}"))
+        checks.append((f"신 시스템 2023-01 ~ {last:%Y-%m} 빠진 칸 없음", recent_count == recent_expected,
+                       f"{recent_count:,} / {recent_expected:,}칸"))
 
         # 4. 구 시스템 vs 신 시스템 값 대조
         recon = q("""
@@ -125,7 +139,8 @@ def main() -> None:
               on c.source_system = 'current' and (c.measured_at, c.station_code, c.item_code)
                  = (l.measured_at, l.station_code, l.item_code)
             where l.source_system = 'legacy'""")[0]
-        only_current = q("""select count(*) from measurement c where c.source_system = 'current' and not exists (
+        only_current = q("""select count(*) from measurement c where c.source_system = 'current'
+              and c.measured_at < '2023-01-01' and not exists (
             select 1 from measurement l where l.source_system = 'legacy'
               and (l.measured_at, l.station_code, l.item_code) = (c.measured_at, c.station_code, c.item_code))""")[0][0]
         by_place = q("""
@@ -156,7 +171,7 @@ def main() -> None:
             w.writerows(diffs)
         total, only_legacy, same_value, diff_value, diff_status = recon
         rate = same_value / total * 100
-        checks.append(("구·신 시스템 키가 서로 빠짐없이 짝지어지는지", only_legacy == 0 and only_current == 0,
+        checks.append(("구·신 시스템 키가 서로 빠짐없이 짝지어지는지 (2020~2022)", only_legacy == 0 and only_current == 0,
                        f"구에만 {only_legacy}, 신에만 {only_current}"))
         sections.append(
             "## 4. 구 시스템과 신 시스템 값 대조\n\n"
@@ -212,7 +227,8 @@ def main() -> None:
 
     head = ["# 이관 검증 보고서", "",
             f"만든 시각: {datetime.now():%Y-%m-%d %H:%M}  ",
-            "대상: 서울시 대기오염 1시간 평균 자료 2020~2022년, 측정소 25곳, 항목 6종 (SO2, NO2, CO, O3, PM10, PM2.5)", "",
+            "대상: 서울시 대기오염 1시간 평균 자료, 측정소 25곳, 항목 6종 (SO2, NO2, CO, O3, PM10, PM2.5). "
+            "구·신 시스템 대조는 두 자료가 겹치는 2020~2022년, 신 시스템은 2026년 최신 월까지", "",
             "## 요약", "", md_table(["검사", "결과", "내용"],
                                     [(n, "통과" if ok else "확인 필요", d) for n, ok, d in checks]), ""]
     (args.out / "verification-report.md").write_text("\n".join(head) + "\n\n" + "\n\n".join(sections) + "\n",

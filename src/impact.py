@@ -5,7 +5,8 @@
 방법 C  측정기 상태 0(정상) 값만, 유효시간 기준 없이
 방법 D  권장 규칙 (sql/valid_views.sql): 상태 0, 일평균 18시간 이상, 연평균 75% 이상
 
-D 는 구 시스템과 신 시스템 둘 다 계산해서, 사후 정정 반영 여부의 영향도 본다.
+방법 비교는 신 시스템 자료(2020년 ~ 최신 월)로 한다. 연평균 판정은 끝난 해만 한다.
+D 는 구 시스템(2020~2022)에도 계산해서, 사후 정정 반영 여부의 영향을 본다.
 대상: 연평균과 24시간 기준이 함께 있는 4개 항목 (SO2, NO2, PM10, PM2.5).
 
 사용법: python src/impact.py --dsn postgresql://localhost/air --out docs
@@ -74,7 +75,7 @@ def build_sql():
     select r.method, r.source_system, s.station_name, r.item_code, r.yr,
            r.annual_mean, r.exceed_days, r.daily_days, std.annual_std
     from r join ref_station s using (station_code) join std using (item_code)
-    where r.method = 'D' or r.source_system = 'legacy'
+    where r.method = 'D' or r.source_system = 'current'
     order by 2, 1, 3, 4, 5
     """
 
@@ -105,7 +106,18 @@ def main():
         invalid_years = conn.execute("""
             select a.source_system, s.station_name, a.item_code, a.yr, a.valid_hours, a.year_hours
             from valid_annual a join ref_station s using (station_code)
-            where not a.is_valid and a.item_code in (1,3,8,9) order by 1,2,3,4""").fetchall()
+            where a.is_full_year and not a.is_valid and a.item_code in (1,3,8,9) order by 1,2,3,4""").fetchall()
+        partial = conn.execute("""select yr, max(last_hour) from (
+            select extract(year from measured_at)::int yr, max(measured_at) last_hour from measurement
+            where source_system = 'current' group by 1) t
+            where last_hour < make_timestamp(yr, 12, 31, 23, 0, 0) group by 1""").fetchall()
+        bad_months = conn.execute("""
+            with m as (select station_code, item_code, date_trunc('month', measured_at) mon,
+                              count(*) filter (where instrument_status = 0 and avg_value >= 0) ok
+                       from measurement where source_system = 'current' group by 1, 2, 3)
+            select extract(year from mon)::int, count(*),
+                   count(*) filter (where ok < 0.75 * extract(epoch from (mon + interval '1 month') - mon) / 3600)
+            from m group by 1 order by 1""").fetchall()
         long_gaps = conn.execute("""
             with t as (select source_system, station_code, item_code, measured_at,
                               measured_at - row_number() over (partition by source_system, station_code, item_code
@@ -118,6 +130,9 @@ def main():
     # 키: (system, method, station, item, yr)
     data = {(r[1], r[0], r[2], r[3], r[4]): r for r in rows}
     keys = sorted({(k[2], k[3], k[4]) for k in data})
+    partial_years = {y: last for y, last in partial}
+    full_keys = [k for k in keys if k[2] not in partial_years]
+    full_years = sorted({k[2] for k in full_keys})
 
     with open(out / "impact_by_station_year.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
@@ -138,8 +153,8 @@ def main():
         max_dev = {}
         day_diff = 0
         worst_days = None
-        for st, item, yr in keys:
-            x, d = get("legacy", method, st, item, yr), get("legacy", "D", st, item, yr)
+        for st, item, yr in full_keys:
+            x, d = get("current", method, st, item, yr), get("current", "D", st, item, yr)
             if not x or not d:
                 continue
             if x[5] is not None and x[5] < 0:
@@ -170,14 +185,18 @@ def main():
                               verdict(lm, l[8]), verdict(cm, c[8]), l[6], c[6]))
 
     final_exceed = [(k, get("current", "D", *k)) for k in keys if get("current", "D", *k)]
+    yr_label = lambda y: f"{y} ({partial_years[y]:%m}월까지)" if y in partial_years else str(y)  # noqa: E731
 
     names = {"A": "원자료 그대로", "B": "-9999 만 빼고", "C": "정상 상태 값만 (유효시간 기준 없음)"}
     L = []
     L.append("# 영향 보고서: 걸러 쓰는 방법에 따라 보고서 숫자가 얼마나 달라지나\n")
-    L.append("대상: 서울 25개 측정소, 2020~2022년, 연평균과 24시간 기준이 함께 있는 4개 항목(SO2, NO2, PM10, PM2.5). "
-             f"측정소·항목·연도 조합 {len(keys)}개.\n")
+    L.append(f"대상: 서울 25개 측정소, {min(full_years)}~{max(full_years)}년과 "
+             + ", ".join(f"{y}년 {partial_years[y]:%m월 %d일}" for y in partial_years) + "까지, "
+             "연평균과 24시간 기준이 함께 있는 4개 항목(SO2, NO2, PM10, PM2.5). 신 시스템(대기환경정보시스템) 자료.\n")
+    if partial_years:
+        L.append("끝나지 않은 해(" + ", ".join(map(str, partial_years)) + ")는 연평균 판정을 하지 않고, 기준 초과 일수만 그때까지로 셉니다.\n")
     L.append("권장 방법(D): 측정기 상태 정상 값만 쓰고, 일평균은 유효 18시간 이상인 날만, 연평균은 그해 시간의 75% 이상 측정된 경우만 계산.\n")
-    L.append("## 1. 방법별 비교 (구 시스템 자료, 권장 방법 D 와 비교)\n")
+    L.append(f"## 1. 방법별 비교 ({min(full_years)}~{max(full_years)}년, 측정소·항목·연도 조합 {len(full_keys)}개, 권장 방법 D 와 비교)\n")
     L.append("| 방법 | 연평균이 음수로 나온 조합 | 기준 달성/초과 판정이 D 와 다른 조합 | D 에서는 판정 불가인데 판정을 낸 조합 | 기준 초과 일수 차이 합계 |")
     L.append("|---|---|---|---|---|")
     for method, neg, flips, und, _, day_diff, _ in summary:
@@ -206,6 +225,12 @@ def main():
     else:
         L.append("없음. 모든 측정소·항목·연도가 75% 이상 측정되어 연평균 판정이 가능합니다.")
     L.append("")
+    L.append("월평균을 판정하면 안 되는 측정소·항목·월 (유효 측정 75% 미만, 6개 항목 전체):\n")
+    L.append("| 연도 | 측정소·항목·월 | 판정 불가 |")
+    L.append("|---|---|---|")
+    for y, n, b in bad_months:
+        L.append(f"| {yr_label(y)} | {n:,} | {b} |")
+    L.append("")
     L.append("측정이 1주일 넘게 연속으로 멈춘 구간 (신 시스템, 월보고·계절 분석에서 해당 기간은 대표성이 없음):\n")
     L.append("| 측정소 | 항목 | 시작 | 끝 | 시간 |")
     L.append("|---|---|---|---|---|")
@@ -223,23 +248,26 @@ def main():
         L.append("차이 없음.")
     L.append("")
     L.append("## 4. 권장 방법으로 낸 결과 (신 시스템)\n")
+    L.append("끝나지 않은 해는 연평균 판정을 하지 않습니다.\n")
     L.append("| 항목 | 연도 | 연평균 기준 초과 측정소 수 | 24시간 기준 초과 일수 합계 | 초과 일수 가장 많은 측정소 |")
     L.append("|---|---|---|---|---|")
     for item in STANDARDS:
-        for yr in (2020, 2021, 2022):
+        for yr in sorted({k[2] for k in keys}):
             rs = [r for (st, it, y), r in final_exceed if it == item and y == yr]
             over = sum(1 for r in rs if verdict(r[5], r[8]) == "초과")
+            undecided = sum(1 for r in rs if r[5] is None)
             days = sum(r[6] for r in rs)
             top = max(rs, key=lambda r: r[6])
             top_s = f"{top[2]} {top[6]}일" if top[6] else "-"
-            L.append(f"| {STANDARDS[item][0]} | {yr} | {over} / {len(rs)} | {days}일 | {top_s} |")
+            annual = "판정 안 함" if yr in partial_years else f"{over} / {len(rs)}" + (f" (판정 불가 {undecided})" if undecided else "")
+            L.append(f"| {STANDARDS[item][0]} | {yr_label(yr)} | {annual} | {days}일 | {top_s} |")
     L.append("")
     L.append("서울 25개 측정소 연평균의 평균 (공식 통계와 맞춰 보기 위한 값, 신 시스템·방법 D):\n")
-    L.append("| 항목 | 2020 | 2021 | 2022 |")
-    L.append("|---|---|---|---|")
+    L.append("| 항목 | " + " | ".join(map(str, full_years)) + " |")
+    L.append("|---|" + "---|" * len(full_years))
     for item in STANDARDS:
         vals = []
-        for yr in (2020, 2021, 2022):
+        for yr in full_years:
             ms = [float(r[5]) for (st, it, y), r in final_exceed if it == item and y == yr and r[5] is not None]
             vals.append(fmt(item, sum(ms) / len(ms)) if ms else "-")
         L.append(f"| {STANDARDS[item][0]} | " + " | ".join(vals) + " |")

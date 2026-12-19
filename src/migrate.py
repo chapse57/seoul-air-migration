@@ -5,7 +5,8 @@
 
 data/raw 에 있어야 하는 파일 (data/README.md 참고)
     AIR_HOUR_2020.csv ... AIR_HOUR_2022.csv        구 시스템
-    air_monitor_2020.zip ... air_monitor_2022.zip  신 시스템 (월별 CSV 묶음)
+    air_monitor_2020.zip ... air_monitor_2025.zip  신 시스템 (월별 CSV 묶음)
+    air_monitor_202601.csv ...                     신 시스템 (아직 연도 묶음이 없는 올해 월별 파일)
     stations.csv, items.csv                         코드표 (CP949)
 
 한 번 더 돌려도 결과가 같다. 표를 지우고 처음부터 다시 넣는다.
@@ -141,6 +142,10 @@ def main() -> None:
                 for info in sorted(zf.infolist(), key=lambda i: i.filename):
                     with zf.open(info) as raw:
                         migrate_file(conn, CURRENT, f"{path.name}:{info.filename}", raw, stations, items, seen[CURRENT])
+
+        for path in sorted(args.data.glob("air_monitor_[0-9][0-9][0-9][0-9][0-9][0-9].csv")):
+            with open(path, "rb") as raw:
+                migrate_file(conn, CURRENT, path.name, raw, stations, items, seen[CURRENT])
 
         conn.execute("analyze measurement")
         conn.commit()

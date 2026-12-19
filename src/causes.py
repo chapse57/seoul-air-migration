@@ -8,6 +8,8 @@ from pathlib import Path
 import psycopg
 
 STATUS_NAMES = {0: "정상", 1: "교정", 2: "비정상", 4: "전원단절", 8: "보수중", 9: "자료이상"}
+# 여의도 한강공원 서울세계불꽃축제 날짜 (서울시·한강공원 공지로 확인)
+FIREWORKS = ("2023-10-07", "2025-09-27", "2026-09-05")
 
 
 def q(conn, sql):
@@ -23,28 +25,28 @@ def main():
     with psycopg.connect(args.dsn) as conn:
         by_status = q(conn, """
             select instrument_status, count(*), count(*) filter (where avg_value < 0), max(avg_value)
-            from measurement where source_system = 'legacy' group by 1 order by 1""")
+            from measurement where source_system = 'current' group by 1 order by 1""")
         neg_kinds = q(conn, """
             select avg_value, count(*), count(*) filter (where instrument_status = 0)
-            from measurement where source_system = 'legacy' and avg_value < 0
+            from measurement where source_system = 'current' and avg_value < 0
             group by 1 order by 2 desc""")
         calib_hours = q(conn, """
             select extract(hour from measured_at)::int, count(*) from measurement
-            where source_system = 'legacy' and instrument_status = 1 group by 1 order by 1""")
+            where source_system = 'current' and instrument_status = 1 group by 1 order by 1""")
         calib_high = q(conn, """
             select avg_value, count(*) from measurement
-            where source_system = 'legacy' and instrument_status <> 0 and avg_value >= 500
+            where source_system = 'current' and instrument_status <> 0 and avg_value >= 500
             group by 1 order by 2 desc limit 5""")
         long_repairs = q(conn, """
             with t as (select station_code, item_code, measured_at,
                               measured_at - row_number() over (partition by station_code, item_code
                                                                order by measured_at) * interval '1 hour' g
-                       from measurement where source_system = 'legacy' and instrument_status = 8),
+                       from measurement where source_system = 'current' and instrument_status = 8),
             runs as (select station_code, item_code, min(measured_at) a, max(measured_at) b, count(*) n
                      from t group by 1, 2, g having count(*) >= 24 * 14)
-            select s.station_name, string_agg(i.item_name, ', ' order by i.item_code), min(a), max(b), max(n)
+            select s.station_name, string_agg(i.item_name, ', ' order by i.item_code), a, b, n
             from runs join ref_station s using (station_code) join ref_item i using (item_code)
-            group by s.station_name, date_trunc('day', a) order by 5 desc""")
+            group by s.station_name, a, b, n order by 5 desc""")
         missing = q(conn, """
             with grid as (select s.station_code, i.item_code, t measured_at
                           from ref_station s cross join ref_item i
@@ -75,24 +77,29 @@ def main():
                  and l.station_code = c.station_code and l.item_code = c.item_code
             where c.source_system = 'current' and c.saved_at > c.measured_at + interval '30 day'
             group by 1 order by 1""")
-        spikes = q(conn, """
+        big_marker = q(conn, """
+            select extract(year from measured_at)::int, count(*), min(measured_at),
+                   count(*) filter (where instrument_status = 0)
+            from measurement where source_system = 'current' and avg_value >= 99999 group by 1 order by 1""")
+        last = q(conn, "select max(measured_at) from measurement where source_system = 'current'")[0][0]
+        fw = ",".join(f"'{d}'" for d in FIREWORKS)
+        spike_rows = q(conn, f"""
             with v as (select measured_at, station_code, item_code, avg_value from measurement
-                       where source_system = 'current' and instrument_status = 0),
+                       where source_system = 'current' and instrument_status = 0 and item_code in (8, 9)),
             med as (select measured_at, item_code, percentile_cont(0.5) within group (order by avg_value) md, count(*) k
                     from v group by 1, 2)
-            select i.item_name, count(*) filter (where v.avg_value >= 10 * md),
-                   max(v.avg_value) filter (where v.avg_value >= 10 * md), max(v.avg_value)
+            select s.station_name, i.item_name, v.measured_at, v.avg_value, md,
+                   v.measured_at::date in ({fw}) and extract(hour from v.measured_at) between 19 and 23
             from v join med using (measured_at, item_code) join ref_item i using (item_code)
-            where k >= 15 and md > 0 and i.item_code in (8, 9)
-            group by 1 order by 1""")
-
+                 join ref_station s using (station_code)
+            where k >= 15 and md > 0 and v.avg_value >= 10 * md order by v.avg_value desc""")
     total_bad = sum(n for st, n, *_ in by_status if st != 0)
     neg_total = sum(n for _, n, _ in neg_kinds)
     neg_ok = sum(z for *_, z in neg_kinds)
     day_calib = sum(n for h, n in calib_hours if 9 <= h <= 17)
     calib_total = sum(n for _, n in calib_hours)
     L = ["# 원인 판명: 이상한 값은 왜 생겼나\n",
-         "구 시스템 자료(2020~2022, 25개 측정소, 6개 항목, 394만 칸)를 기준으로, 보고서에 그대로 쓰면 안 되는 값을 종류별로 나누고 "
+         f"신 시스템 자료(2020년 1월 ~ {last:%Y년 %m월}, 25개 측정소, 6개 항목)를 기준으로, 보고서에 그대로 쓰면 안 되는 값을 종류별로 나누고 "
          "각각의 원인을 데이터 안에서 찾은 근거와 함께 적었습니다.\n",
          "## 요약\n",
          "| 번호 | 종류 | 규모 | 원인 | 근거 | 판단 |",
@@ -106,16 +113,22 @@ def main():
     L.append(f"| 4 | 음수 값 | {neg_total:,}칸 (위 1~3에 포함) | 결측 표시(-9999, -9.999, -1000 등)와 장비 이상 때의 음수 측정값 | "
              f"서로 다른 값이 {len(neg_kinds)}가지, 상태가 정상인 칸은 {neg_ok}개 | "
              "값으로 거르지 말고 상태로 거름 |")
+    bm_total = sum(r[1] for r in big_marker)
+    if big_marker:
+        L.append(f"| 4-1 | 큰 양수 표시 100000 | {bm_total:,}칸 (위 1~3에 포함) | {big_marker[0][2]:%Y년 %m월}부터 새로 쓰이기 시작한 결측 표시 | "
+                 f"상태가 정상인 칸은 {sum(r[3] for r in big_marker)}개, 음수가 아니라서 음수만 거르는 방식에도 남음 | 상태로 거름 |")
     L.append(f"| 5 | 원천 결측 | {sum(r[3] for r in missing)}칸 | 측정·전송 자체가 안 됨 | "
              f"구·신 시스템 모두 없음 | 채우지 않고 결측으로 둠 |")
-    L.append(f"| 6 | 구 시스템에 사후 정정 미반영 | {len({(r[0], r[1]) for r in diffs})}개 측정소·월 | "
+    L.append(f"| 6 | 구 시스템에 사후 정정 미반영 (2020~2022 대조) | {len({(r[0], r[1]) for r in diffs})}개 측정소·월 | "
              "신 시스템에서 2023년 5~6월에 한 정정이 구 시스템 사본에 안 들어감 | 다른 칸 전부가 같은 날 신 시스템에 다시 저장됨 | 신 시스템 자료 사용 |")
-    spike_max = max((float(r[2]) for r in spikes if r[2] is not None), default=0)
-    L.append(f"| 7 | 정상 상태인데 튀는 값 | 기준 판정에 영향 주는 것 없음 | 측정소 주변의 순간적인 오염 | 같은 시각 다른 측정소 중앙값의 10배 넘는 미세먼지 값 "
-             f"{sum(r[1] for r in spikes)}건, 가장 큰 것도 {spike_max:g}㎍/㎥ | 정상 상태 값은 그대로 사용 |")
+    fw_hits = [r for r in spike_rows if r[5]]
+    big_spikes = [r for r in spike_rows if float(r[3]) >= 100]
+    L.append(f"| 7 | 정상 상태인데 다른 측정소보다 크게 튀는 값 | {len(spike_rows)}건 | 실제 사건: 100㎍/㎥ 넘는 {len(big_spikes)}건 중 "
+             f"{sum(1 for r in big_spikes if r[5])}건이 여의도 불꽃축제 밤(영등포·양천·마포 측정소) | "
+             "같은 시각 다른 측정소 중앙값의 10배 이상, 축제 날짜·시간과 일치 | 오류가 아니므로 지우지 않음 |")
     L.append("")
 
-    L.append("## 1. 측정기 상태별 규모 (구 시스템)\n")
+    L.append("## 1. 측정기 상태별 규모\n")
     L.append("| 상태 | 칸 수 | 그중 음수 | 최댓값 |")
     L.append("|---|---|---|---|")
     for s, n, ng, mx in by_status:
@@ -147,14 +160,22 @@ def main():
         L.append(f"| {float(v):g} | {n:,} | {z} |")
     L.append(f"\n이 밖에 {len(neg_kinds) - 10}가지 값이 {sum(n for _, n, _ in neg_kinds[10:]):,}칸 더 있습니다. -9999만 빼는 흔한 방식으로는 나머지 표시와 교정 중 큰 값이 남습니다. 모든 음수는 상태가 정상이 아니므로, 상태로 거르면 한 번에 걸러집니다.\n")
 
-    L.append("## 5. 원천 결측 (구 시스템에 칸 자체가 없음)\n")
+    if big_marker:
+        L.append("## 4-1. 최근 새로 생긴 표시 100000\n")
+        L.append("| 연도 | 칸 수 | 처음 나온 시각 | 그중 상태 정상 |")
+        L.append("|---|---|---|---|")
+        for y, n, first, ok in big_marker:
+            L.append(f"| {y} | {n} | {first:%Y-%m-%d %H시} | {ok} |")
+        L.append("\n2022년까지는 없던 값입니다. 음수만 결측으로 보는 처리에서는 이 값이 그대로 평균에 들어가, "
+                 "한 측정소의 연평균이 수백 ㎍/㎥로 나옵니다(영향 보고서 참고). 상태가 모두 정상이 아니어서 상태로 거르면 빠집니다.\n")
+    L.append("## 5. 원천 결측 (구 시스템에 칸 자체가 없음, 2020~2022)\n")
     L.append("| 측정소 | 시작 | 끝 | 칸 수 | 신 시스템에도 없는지 |")
     L.append("|---|---|---|---|---|")
     for name, a, b, n, in_cur in missing:
         L.append(f"| {name} | {a:%Y-%m-%d %H시} | {b:%Y-%m-%d %H시} | {n} | {'신 시스템에도 없음' if in_cur == 0 else f'신 시스템엔 {in_cur}칸 있음'} |")
     L.append("")
 
-    L.append("## 6. 구·신 시스템 차이의 원인: 사후 정정\n")
+    L.append("## 6. 구·신 시스템 차이의 원인: 사후 정정 (2020~2022)\n")
     L.append("| 측정소 | 월 | 값이 다른 칸 | 상태가 다른 칸 | 신 시스템에 다시 저장된 날 |")
     L.append("|---|---|---|---|---|")
     for name, ym, a, b, saved in diffs:
@@ -166,16 +187,20 @@ def main():
     for y, n, same in late:
         L.append(f"| {y} | {n:,} | {same:,} |")
     L.append("\n2020~2021년 정정은 두 시스템에 모두 들어갔지만, 2023년 5~6월에 한 2022년 자료 정정은 구 시스템에 없습니다. "
-             "구 시스템 공개 자료는 그 무렵부터 정정이 반영되지 않는 사본으로 보이므로, 2022년 자료는 신 시스템 것을 써야 합니다. "
+             "구 시스템 공개 파일은 모두 2023년 4월 3일에 마지막으로 수정되었고 2022년에서 끝나므로, 그 뒤 정정이 들어갈 수 없었습니다. "
+             "2022년 자료도 신 시스템 것을 써야 합니다. "
              "금천구 측정소의 경우 신 시스템에는 2022-10-06 15시와 11월 15~16일에 전원단절 기록이 있지만 구 시스템에는 정상으로 남아 있습니다.\n")
 
-    L.append("## 7. 정상 상태 값 점검 (신 시스템, 미세먼지)\n")
-    L.append("| 항목 | 같은 시각 다른 측정소 중앙값의 10배 이상 | 그중 가장 큰 값 | 정상 상태 전체 최댓값 |")
-    L.append("|---|---|---|---|")
-    for it, n, smx, mx in spikes:
-        L.append(f"| {it} | {n} | {'-' if smx is None else f'{float(smx):g}'} | {float(mx):g} |")
-    L.append("\n다른 측정소보다 크게 튄 값은 모두 다른 곳이 1~2㎍/㎥로 아주 깨끗할 때 30㎍/㎥ 아래로 오른 것이라 "
-             "측정소 주변의 순간적인 오염으로 보이고, 기준(24시간 35㎍/㎥) 판정을 바꾸지 않습니다. 정상 상태 값은 그대로 써도 됩니다.\n")
+    L.append("## 7. 정상 상태인데 크게 튄 값 (신 시스템, 미세먼지)\n")
+    L.append("같은 시각 다른 측정소 중앙값의 10배 이상인 값 중 100㎍/㎥ 넘는 것:\n")
+    L.append("| 측정소 | 항목 | 시각 | 값 | 다른 측정소 중앙값 | 불꽃축제 밤 |")
+    L.append("|---|---|---|---|---|---|")
+    for st_name, it, t, v, md, is_fw in big_spikes:
+        L.append(f"| {st_name} | {it} | {t:%Y-%m-%d %H시} | {float(v):g} | {float(md):g} | {'예' if is_fw else ''} |")
+    L.append(f"\n여의도 한강공원에서 서울세계불꽃축제가 열린 날({', '.join(FIREWORKS)}) 밤에 가까운 측정소만 크게 올랐습니다. "
+             "장비 오류가 아니라 실제로 공기가 나빠진 것이므로 **이상값이라고 지우면 안 됩니다.** "
+             f"나머지 {len(spike_rows) - len(fw_hits)}건은 다른 곳이 깨끗할 때 한 측정소만 오른 경우로, 가장 큰 것이 "
+             f"{max((float(r[3]) for r in spike_rows if not r[5]), default=0):g}㎍/㎥입니다.\n")
 
     Path(args.out, "causes.md").write_text("\n".join(L), encoding="utf-8")
     print("\n".join(L))
