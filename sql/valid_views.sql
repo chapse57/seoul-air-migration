@@ -4,6 +4,7 @@
 --    값으로 거르지 않고 상태로 거른다.
 -- 2) 일평균: 유효 시간값이 18시간(24시간의 75%) 이상인 날만 계산한다.
 -- 3) 연평균: 유효 시간값이 그해 전체 시간의 75% 이상일 때만 계산한다.
+--    아직 끝나지 않은 해(자료가 12월 31일 23시까지 없는 해)는 연평균을 판정하지 않는다.
 --    (서울시: 통계 처리 기간 중 75% 이상 측정치가 확보된 경우에만 유효)
 -- 원본 이관 테이블(measurement)은 건드리지 않고 뷰로만 만든다.
 
@@ -29,8 +30,14 @@ with h as (
          extract(year from measured_at)::int as yr,
          count(*) as valid_hours, avg(avg_value) as annual_mean
   from valid_hour group by 1, 2, 3, 4
+),
+last as (
+  select source_system, extract(year from measured_at)::int as yr, max(measured_at) as last_hour
+  from measurement group by 1, 2
 )
 select h.*,
-       (extract(epoch from make_date(yr + 1, 1, 1)::timestamp - make_date(yr, 1, 1)::timestamp) / 3600)::int as year_hours,
-       valid_hours >= 0.75 * (extract(epoch from make_date(yr + 1, 1, 1)::timestamp - make_date(yr, 1, 1)::timestamp) / 3600) as is_valid
-from h;
+       l.last_hour >= make_timestamp(h.yr, 12, 31, 23, 0, 0) as is_full_year,
+       (extract(epoch from make_date(h.yr + 1, 1, 1)::timestamp - make_date(h.yr, 1, 1)::timestamp) / 3600)::int as year_hours,
+       l.last_hour >= make_timestamp(h.yr, 12, 31, 23, 0, 0)
+       and valid_hours >= 0.75 * (extract(epoch from make_date(h.yr + 1, 1, 1)::timestamp - make_date(h.yr, 1, 1)::timestamp) / 3600) as is_valid
+from h join last l using (source_system, yr);
